@@ -8,8 +8,10 @@ import mod from '../index.mjs'
 import { dayKey, nextResetAt, periodOf, prevDayKey } from '../lib/schedule.mjs'
 import { chatRecord, loadState, rememberInjection, saveState } from '../lib/state.mjs'
 import { cleanDigest, digestRequest, fallbackDigest, pickLogRows } from '../lib/digest.mjs'
+import { canonicalChatId, legacyChatId, migrateStateKeys, sameChat } from '../lib/chatid.mjs'
 
-const groupId = 'group:1'
+// 宿主 2026-12 迁移后的键格式；旧写法 group:1 仍要能读。
+const groupId = 'qq:group:1'
 const yesterday = () => prevDayKey(periodOf(new Date()))
 
 function makeApi(settings = {}) {
@@ -36,8 +38,8 @@ function makeApi(settings = {}) {
       hub: {
         sessions: () => ({ [groupId]: { sessionId: 'session-new' } }),
         chatLogOf: () => [
-          { t: 1, chatId: groupId, who: 'user', text: '昨天聊了关山灯' },
-          { t: 2, chatId: 'group:2', who: 'user', text: '别的群不该进摘要' },
+          { t: 1, chatId: legacyChatId(groupId), who: 'user', text: '昨天聊了关山灯' },
+          { t: 2, chatId: 'qq:group:2', who: 'user', text: '别的群不该进摘要' },
           { t: 3, chatId: groupId, who: 'bot', text: '收到' },
           { t: 4, chatId: groupId, who: 'user', text: '已遗忘的内容', forgottenAt: 123 },
         ],
@@ -221,6 +223,43 @@ test('主人命令：别人不能重置，主人只能重置当前聊天', async
   const ok = await t.hooks.command.run('现在', { chatId: groupId, userId: 'owner' })
   assert.match(ok, /已重置/)
   assert.deepEqual(t.resets, [groupId])
+})
+
+test('会话键兼容：新旧写法归一，旧键并入新键', () => {
+  assert.equal(canonicalChatId('group:1'), 'qq:group:1')
+  assert.equal(canonicalChatId('private:42'), 'qq:private:42')
+  assert.equal(canonicalChatId('qq:group:1'), 'qq:group:1')
+  assert.equal(canonicalChatId('system:diary'), '')
+  assert.equal(legacyChatId('qq:group:1'), 'group:1')
+  assert.ok(sameChat('group:1', 'qq:group:1'))
+  assert.ok(!sameChat('qq:group:1', 'qq:group:2'))
+  const state = { chats: { 'group:1': { lastPeriod: '2026-12-06', injected: { s1: '2026-12-05' } } } }
+  assert.equal(migrateStateKeys(state), 1)
+  assert.deepEqual(Object.keys(state.chats), ['qq:group:1'])
+  assert.equal(state.chats['qq:group:1'].injected.s1, '2026-12-05')
+  assert.equal(migrateStateKeys(state), 0)
+})
+
+test('宿主迁移后：用新键重置、旧状态自动迁移、旧格式流水仍可提炼', async () => {
+  const t = makeApi()
+  writeFileSync(join(t.dir, 'state.json'), JSON.stringify({
+    version: 1,
+    chats: {
+      'group:1': { lastPeriod: yesterday(), lastResetAt: 1, digest: null, injected: {} },
+    },
+  }))
+  const exported = mod.setup(t.api)
+  const moved = JSON.parse(readFileSync(join(t.dir, 'state.json'), 'utf8'))
+  assert.ok(moved.chats['qq:group:1'])
+  assert.ok(!moved.chats['group:1'])
+
+  const result = await exported.runNow()
+  assert.equal(result.reset, 1)
+  assert.deepEqual(t.resets, ['qq:group:1']) // 宿主只认新键
+  assert.match(t.asks[0].text, /昨天聊了关山灯/) // 旧格式流水仍被读进摘要
+
+  const ctx = t.hooks.contexts[0]
+  assert.match(ctx({ chat: { chatId: 'qq:group:1' }, sessionId: 'session-new' }), /【昨日会话摘要/)
 })
 
 test('入口导出和 manifest 一致，且顶层加载不需要插件环境', async () => {

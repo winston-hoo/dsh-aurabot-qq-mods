@@ -1,6 +1,8 @@
 // 昨日对话提炼：输入只来自宿主聊天流水，输出只交给本地模型和本地状态。
 // 不联网、不读账号 Cookie、不往任何外部地址发送数据。
 
+import { sameChat } from './chatid.mjs'
+
 const SYSTEM = [
   '你是会话交接助手。把一段聊天记录压缩成极简摘要，供新会话接着聊。',
   '硬要求：',
@@ -28,7 +30,8 @@ export function pickLogRows(rows, chatId, { maxMessages = 120, maxChars = 8000 }
   for (let i = rows.length - 1; i >= 0 && lines.length < limit; i--) {
     const row = rows[i]
     if (!row || typeof row !== 'object' || row.forgottenAt) continue
-    if (String(row.chatId || '') !== id) continue
+    // 宿主的流水键在 2026-12 从 group: 换成 qq:group:，两种写法都认。
+    if (!sameChat(row.chatId, id)) continue
     const text = String(row.text || '').trim()
     if (!text) continue
     const who = String(row.who || '').toLowerCase() === 'bot' ? '她' : '对方'

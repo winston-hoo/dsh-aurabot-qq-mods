@@ -8,15 +8,17 @@
  * + plugin-internals（hub.sessions / hub.chatLogOf / hub.resetChat）。
  * 数据：只从本机聊天流水读，只写本机 state.json；提炼走本地模型 api.ask；不联网、不发外部地址。
  * 安全：重置是写操作。默认首次运行只登记不重置；主人命令只作用于当前聊天；subagent 委派完全不用。
+ * 兼容：宿主 2026-12 QQ 迁移后聊天键从 group:/private: 变成 qq:group:/qq:private:，
+ *       本模块内部统一用新键，旧键只用于读取旧日志和旧状态。
  */
 
 import { join } from 'node:path'
 import { nextResetAt, periodOf, prevDayKey } from './lib/schedule.mjs'
 import { chatRecord, loadState, rememberInjection, saveState } from './lib/state.mjs'
 import { cleanDigest, digestRequest, fallbackDigest, pickLogRows } from './lib/digest.mjs'
+import { canonicalChatId, findChatKey, migrateStateKeys } from './lib/chatid.mjs'
 
 const TICK_MS = 60_000
-const CHAT_ID_RE = /^(private|group):/
 
 export const SETTINGS = [
   { key: 'enabled', label: '开启每日拆分', type: 'switch', hint: '关掉后不再自动开新会话，也不再注入摘要。' },
@@ -40,15 +42,17 @@ export const SETTINGS = [
 
 function scopeMatch(chatId, scope) {
   const s = String(scope || 'all')
-  if (s === 'group') return String(chatId).startsWith('group:')
-  if (s === 'private') return String(chatId).startsWith('private:')
+  const id = canonicalChatId(chatId)
+  if (!id) return false
+  if (s === 'group') return id.startsWith('qq:group:')
+  if (s === 'private') return id.startsWith('qq:private:')
   return true
 }
 
 export default {
   id: 'daily-session',
   name: '每日会话拆分',
-  version: '1.0.0',
+  version: '1.0.1',
   api: 1,
   description: '每天自动开新会话，按聊天提炼前一天对话，只在新会话首轮注入摘要，降低上下文和 token 压力',
   defaults: {
@@ -69,6 +73,8 @@ export default {
     const dataDir = api.dataDir()
     const statePath = join(dataDir, 'state.json')
     const state = loadState(statePath, api.log)
+    // 宿主迁移过聊天键：启动时把旧键并入新键，防止同一聊天被拆两次。
+    if (migrateStateKeys(state)) saveState(statePath, state, api.log)
     const hub = api.core?.hub || {}
     const settings = () => api.settings?.() || {}
     let busy = false
@@ -87,7 +93,7 @@ export default {
         logWarn('每日会话拆分：读会话清单失败：', error?.message || error)
       }
       for (const id of Object.keys(state.chats || {})) ids.add(id)
-      return [...ids].filter((id) => CHAT_ID_RE.test(id))
+      return [...new Set([...ids].map((id) => canonicalChatId(id)).filter(Boolean))]
     }
 
     /** 提炼某聊天某一天的流水。失败有原文摘录回落，不让功能静默失效。 */
@@ -120,7 +126,9 @@ export default {
 
     /** 重置一个聊天：先备摘要，再开新会话，最后记账。 */
     const resetOne = async (chatId, period, s) => {
-      const rec = chatRecord(state, chatId)
+      const id = canonicalChatId(chatId)
+      if (!id) return null
+      const rec = chatRecord(state, id)
       const yesterday = prevDayKey(period)
 
       if (!s.injectDigest) {
@@ -134,22 +142,23 @@ export default {
       let reset = false
       if (!s.dryRun) {
         try {
-          reset = typeof hub.resetChat === 'function' ? Boolean(hub.resetChat(chatId)) : false
+          // 宿主只认当前键（qq:…）；传旧键会被 resetChat 静默返回 false。
+          reset = typeof hub.resetChat === 'function' ? Boolean(hub.resetChat(id)) : false
         } catch (error) {
-          logError(`每日会话拆分：重置 ${chatId} 失败：`, error?.message || error)
+          logError(`每日会话拆分：重置 ${id} 失败：`, error?.message || error)
         }
       }
 
       rec.lastPeriod = period
       rec.lastResetAt = Date.now()
       rec.injected = {} // 等新会话真的出现再注入
-      state.chats[chatId] = rec
+      state.chats[id] = rec
       saveState(statePath, state, api.log)
       logInfo(
-        `每日会话拆分：${s.dryRun ? '[试运行] ' : ''}${reset ? '已重置' : '登记'} ${chatId}，周期 ${period}` +
+        `每日会话拆分：${s.dryRun ? '[试运行] ' : ''}${reset ? '已重置' : '登记'} ${id}，周期 ${period}` +
         (rec.digest ? `，备好 ${rec.digest.day} 摘要 ${rec.digest.text.length} 字` : '，昨日无可提炼内容'),
       )
-      return { chatId, period, reset, digest: rec.digest }
+      return { chatId: id, period, reset, digest: rec.digest }
     }
 
     /** 每分钟检查；到期的聊天才重置。首次见到的聊天只登记，不打断当前会话。 */
@@ -162,7 +171,7 @@ export default {
       const results = []
       for (const chatId of activeChats()) {
         if (!scopeMatch(chatId, s.scope)) continue
-        const rec = chatRecord(state, chatId)
+        const rec = chatRecord(state, canonicalChatId(chatId))
         if (!rec.lastPeriod) {
           rec.lastPeriod = period
           state.chats[chatId] = rec
@@ -198,9 +207,9 @@ export default {
     api.context?.(({ chat, sessionId }) => {
       const s = settings()
       if (!s.enabled || !s.injectDigest) return ''
-      const chatId = String(chat?.chatId || '')
-      if (!CHAT_ID_RE.test(chatId)) return ''
-      const rec = state.chats[chatId]
+      const chatId = canonicalChatId(chat?.chatId)
+      if (!chatId) return ''
+      const rec = state.chats[findChatKey(state, chatId)]
       const digest = rec?.digest
       if (!digest?.text || !sessionId) return ''
       if (rec.injected?.[sessionId] === digest.day) return ''
@@ -225,15 +234,15 @@ export default {
       run: async (arg, msg) => {
         const s = settings()
         const a = String(arg || '').trim()
-        const chatId = String(msg?.chatId || '')
-        const rec = state.chats[chatId]
+        const chatId = canonicalChatId(msg?.chatId)
+        const rec = chatId ? state.chats[findChatKey(state, chatId)] : null
 
         if (a === '帮助' || a === 'help') {
           return '用法：/会话拆分 [状态|现在|摘要|帮助]\n现在 = 立刻给当前聊天开新会话并准备昨日摘要'
         }
         if (a === '现在' || a === '重置') {
           if (!api.isOwner?.(msg?.userId)) return '只有主人能重置会话。'
-          if (!CHAT_ID_RE.test(chatId)) return '找不到当前聊天。'
+          if (!chatId) return '找不到当前聊天。'
           const period = periodOf(new Date(), s.resetHour)
           const r = await resetOne(chatId, period, s)
           return `已${s.dryRun ? '试运行' : '重置'}当前会话（周期 ${period}）${r.digest ? `，准备注入 ${r.digest.day} 的摘要` : '，昨日没有可提炼内容'}。`
